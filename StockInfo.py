@@ -6,8 +6,9 @@ import requests
 import re
 import threading
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 import pytz
+import yfinance as yf
 from post_market_info import show_post_market_info
 import ssl
 import urllib3
@@ -23,66 +24,76 @@ update_event = threading.Event()  # 用來控制更新是否停止
 
 global is_US_Stock
 
+def get_yf_code(stock_code):
+    if stock_code.isdigit():
+        return stock_code + ".TW"
+    return stock_code
+
+def get_stock_name_from_cache(stock_code):
+    try:
+        stock_data = load_all_stock_data()
+        for item in stock_data["twse"]:
+            if item.get("Code") == stock_code:
+                return item.get("Name", stock_code)
+        for item in stock_data["tpex"]:
+            if item.get("SecuritiesCompanyCode") == stock_code:
+                return item.get("CompanyName", stock_code)
+        for item in stock_data["tpee"]:
+            if item.get("SecuritiesCompanyCode") == stock_code:
+                return item.get("CompanyName", stock_code)
+    except Exception:
+        pass
+    return stock_code
+
 # 設置抓取股市資料的函數
-def get_stock_info(stock_code,patterns):
-    yahoo_stock_url = f"https://tw.stock.yahoo.com/q/q?s={stock_code}"
+def get_stock_info(stock_code, patterns=None):
+    yf_code = get_yf_code(stock_code)
+    is_tw_stock = yf_code.endswith(".TW")
 
-    def extract_value(pattern_keys, html_content):
-        for key in pattern_keys:
-            match = re.search(patterns[key], html_content)
-            if match:
-                return match.group(1),key
-        return "無法找到",key
+    try:
+        ticker = yf.Ticker(yf_code)
+        fast_info = ticker.fast_info
 
-    response = requests.get(yahoo_stock_url, timeout=10)
-    html_content = response.text
+        price = fast_info.last_price
+        prev_close = fast_info.previous_close
 
-    # 抓取股價
-    stock_price ,key = extract_value(["price_max_up", "price_max_down", "price_up", "price_down", "price_no_change", "US_price_up", "US_price_down", "US_price_no_change"], html_content)
-    if key == "price_max_up" or key == "price_up" or key == "US_price_up":
-        price_color = "Red"  # 上漲顯示紅色
-    elif key == "price_max_down" or key == "price_down" or key == "US_price_down":
-        price_color = "Green"  # 下跌顯示綠色
-    else:
-        price_color = "Black"  # 無變化顯示黑色
+        if price is None or prev_close is None:
+            raise ValueError("無法取得股價")
 
-    # 抓取漲跌(元)
-    change_value ,key= extract_value(["change_value_up", "change_value_down", "change_value_nochange"], html_content)
-    if key == "change_value_up":
-        change_value = "+" + change_value
-        change_color = "Red"  # 上漲顯示紅色
-    elif key == "change_value_down":
-        change_value = "-" + change_value
-        change_color = "Green"  # 下跌顯示綠色
-    else:
-        change_color = "Black"  # 無變化顯示黑色
+        change = round(price - prev_close, 2)
+        change_pct = round((change / prev_close) * 100, 2)
+        volume = fast_info.last_volume or 0
 
-    # 抓取成交量
-    stock_volume ,key= extract_value(["volume"], html_content)
-    if stock_volume == "無法找到":
-        matches = list(re.finditer(patterns["US_volume"], html_content))
-        if len(matches) >= 5:
-            stock_volume = matches[3].group(1)  # 顯示第三個匹配項
-        elif len(matches) >= 4:
-            stock_volume = matches[2].group(1)  # 顯示第二個匹配項
+        stock_name = get_stock_name_from_cache(stock_code)
+        if stock_name == stock_code:
+            try:
+                info = ticker.info
+                stock_name = info.get("longName") or info.get("shortName", stock_code)
+            except Exception:
+                pass
 
-    # 抓取漲跌幅
-    stock_change ,key= extract_value(["change_up", "change_down", "change_no_change"], html_content)
-    if key == "change_up":
-        change_color = "Red"  # 漲幅顯示紅色
-    elif key == "change_down":
-        change_color = "Green"  # 跌幅顯示綠色
-    else:
-        change_color = "Black"  # 無變化顯示黑色
+        if change > 0:
+            price_color = "Red"
+            change_str = f"+{change}"
+        elif change < 0:
+            price_color = "Green"
+            change_str = str(change)
+        else:
+            price_color = "Black"
+            change_str = str(change)
 
-    # 抓取股票名稱
-    stock_name ,key= extract_value(["stock_name"], html_content)
+        volume_display = f"{volume // 1000:,}" if is_tw_stock else f"{volume:,}"
 
-    # 更新UI顯示
-    price_label.config(text=f"目前股價: {stock_price}", fg=price_color)
-    change_label.config(text=f"漲跌幅: {change_value} {stock_change}", fg=change_color)
-    volume_label.config(text=f"成交量: {stock_volume}", fg="DarkOrange")
-    stock_code_label.config(text=f"股票名稱: {stock_name} ({stock_code})")
+        price_label.config(text=f"目前股價: {price}", fg=price_color)
+        change_label.config(text=f"漲跌幅: {change_str} ({change_pct}%)", fg=price_color)
+        volume_label.config(text=f"成交量: {volume_display}", fg="DarkOrange")
+        stock_code_label.config(text=f"股票名稱: {stock_name} ({stock_code})")
+
+    except Exception as e:
+        price_label.config(text="目前股價: 無法找到", fg="Black")
+        change_label.config(text="漲跌幅: 無法找到", fg="Black")
+        volume_label.config(text="成交量: 無法找到", fg="DarkOrange")
+        stock_code_label.config(text=f"股票名稱: ({stock_code})")
         
 
 # 快取 API 結果，避免每次呼叫都重新抓取
@@ -211,59 +222,33 @@ def getpattern():
     return patterns
 
 def update_stock_data(stock_code):
-    # 設置股市開盤和結束時間（台灣股市）
-    market_open_time = "08:55:00"
-    market_close_time = "13:45:00"
-    is_US_Stock = False
-    yahoo_stock_url = f"https://tw.stock.yahoo.com/q/q?s={stock_code}"
-    pattern = getpattern()
-    try:
-        response = requests.get(yahoo_stock_url, timeout=10, verify=False)
-        html_content = response.text
-        # 抓取成交量
-        stock_volume = "無法找到成交量"
-        if re.search(pattern['volume'], html_content):
-            stock_volume = re.search(pattern['volume'], html_content).group(1)
-            # 設置股市開盤和結束時間（台灣股市）
-            market_open_time = "08:55:00"
-            market_close_time = "13:45:00"
-            is_US_Stock = False
-        elif re.search(pattern['US_volume'], html_content):
-            # 設置股市開盤和結束時間（美國股市）
-            market_open_time = "08:25:00"
-            market_close_time = "16:15:00"
-            is_US_Stock = True
-            stock_volume = re.search(pattern['US_volume'], html_content).group(1)
-    except requests.exceptions.RequestException as e:
-        messagebox.showerror("錯誤", f"抓取資料時出現錯誤: {e}")
-    
+    is_US_Stock = not stock_code.isdigit()
+
     if is_US_Stock:
-        # 獲取紐約時區的時間
+        market_open_time = "08:25:00"
+        market_close_time = "16:15:00"
         eastern = pytz.timezone('US/Eastern')
         current_time = datetime.now(eastern).strftime("%H:%M:%S")
     else:
+        market_open_time = "08:55:00"
+        market_close_time = "13:45:00"
         current_time = datetime.now().strftime("%H:%M:%S")
 
-    # 檢查是否在交易時間範圍內
-    if market_open_time <= current_time <= market_close_time  and is_updating and stock_volume != "無法找到成交量":
-        # 如果在交易時間內，持續更新每秒一次
+    if market_open_time <= current_time <= market_close_time and is_updating:
         while market_open_time <= current_time <= market_close_time and is_updating:
-            get_stock_info(stock_code,pattern)
-            for _ in range(1):  # 每秒更新一次
-                if update_event.is_set():  # 檢查是否需要停止
+            get_stock_info(stock_code)
+            for _ in range(1):
+                if update_event.is_set():
                     return
                 time.sleep(1)
                 if is_US_Stock:
-                # 獲取紐約時區的時間
                     eastern = pytz.timezone('US/Eastern')
                     current_time = datetime.now(eastern).strftime("%H:%M:%S")
                 else:
                     current_time = datetime.now().strftime("%H:%M:%S")
     else:
-        # 如果不在交易時間範圍內，只執行一次
-        get_stock_info(stock_code,pattern)
-    
-    # 恢復按鈕狀態
+        get_stock_info(stock_code)
+
     fetch_button.config(state=tk.NORMAL, text="To The Moon", fg="black")
 
 def stop_update():
@@ -325,10 +310,191 @@ root.geometry("230x190")  # 縮小視窗尺寸
 root.configure(bg="#F7F8F9")  # 背景色改為淺灰
 root.resizable(False, False)  # 禁止放大視窗
 
+def show_institutional_info():
+    """顯示三大法人買賣超資訊"""
+    stock_input = stock_code_input.get()
+    if not stock_input:
+        messagebox.showwarning("提示", "請先輸入股票代碼")
+        return
+    stock_code = get_stock_code(stock_input)
+
+    top = tk.Toplevel(root)
+    top.title("三大法人")
+    top.geometry("460x315")
+    top.configure(bg="#F7F8F9")
+    top.resizable(False, False)
+    top.attributes("-topmost", always_on_top)
+
+    # 底部透明度調整列（先 pack，確保在最底層）
+    slider_bar = tk.Frame(top, bg="#EBEBEB")
+    slider_bar.pack(side="bottom", fill="x")
+    tk.Label(slider_bar, text="透明度", font=("Arial", 8),
+             bg="#EBEBEB", fg="#666").pack(side="left", padx=6)
+    top_opacity = ttk.Scale(slider_bar, from_=0.2, to=1.0, orient="horizontal",
+                            command=lambda v: top.wm_attributes('-alpha', float(v)))
+    top_opacity.set(1.0)
+    top_opacity.pack(side="left", fill="x", expand=True, padx=(0, 6), pady=3)
+
+    # 內容區域
+    content_frame = tk.Frame(top, bg="#F7F8F9")
+    content_frame.pack(fill="both", expand=True)
+
+    loading_label = tk.Label(content_frame, text="載入中...", font=("Arial", 11), bg="#F7F8F9")
+    loading_label.pack(expand=True)
+
+    def parse_shares(val_str):
+        try:
+            return int(str(val_str).replace(",", ""))
+        except Exception:
+            return 0
+
+    def lots_str(shares):
+        return f"{abs(shares) // 1000:,} 張"
+
+    def net_display(shares):
+        lots = shares // 1000
+        if shares > 0:
+            return f"▲ {lots:,} 張", "#CC0000"
+        elif shares < 0:
+            return f"▼ {abs(lots):,} 張", "#009900"
+        else:
+            return "─ 0 張", "#666666"
+
+    def fetch_and_display():
+        now = datetime.now()
+        current_time = now.strftime("%H:%M:%S")
+        # 盤中 (09:00~13:30) 看前一天；盤後看當天
+        start_date = now if current_time >= "13:30:00" else now - timedelta(days=1)
+
+        found_row = None
+        found_date = None
+
+        for i in range(7):
+            check_date = start_date - timedelta(days=i)
+            if check_date.weekday() >= 5:
+                continue
+            date_str = check_date.strftime("%Y%m%d")
+            try:
+                url = (f"https://www.twse.com.tw/fund/T86"
+                       f"?response=json&date={date_str}&selectType=ALL")
+                resp = requests.get(url, timeout=10, verify=False)
+                jdata = resp.json()
+                if jdata.get("stat") == "OK" and jdata.get("data"):
+                    for row in jdata["data"]:
+                        if row[0].strip() == stock_code:
+                            found_row = row
+                            found_date = date_str
+                            break
+                if found_row:
+                    break
+            except Exception:
+                continue
+
+        def update_ui():
+            for w in content_frame.winfo_children():
+                w.destroy()
+
+            if not found_row:
+                tk.Label(content_frame,
+                         text="查無三大法人資料\n(上櫃/興櫃股票不在 TWSE T86 範圍內)",
+                         font=("Arial", 11), bg="#F7F8F9", fg="#888",
+                         justify="center").pack(expand=True)
+                return
+
+            d = found_date
+            display_date = f"{d[:4]}/{d[4:6]}/{d[6:8]}"
+            name = found_row[1].strip()
+
+            # 標題列
+            hdr = tk.Frame(content_frame, bg="#4289CA")
+            hdr.pack(fill="x")
+            tk.Label(hdr, text=f"{name} ({stock_code})  三大法人",
+                     font=("Arial", 11, "bold"),
+                     bg="#4289CA", fg="white").pack(pady=6)
+
+            tk.Label(content_frame, text=f"資料日期：{display_date}",
+                     font=("Arial", 9), bg="#F7F8F9", fg="#888").pack(pady=(4, 0))
+
+            # 計算各法人買進/賣出/買賣超（單位：股）
+            # 外資（不含外資自營商）: [2][3][4]
+            f_buy  = parse_shares(found_row[2])
+            f_sell = parse_shares(found_row[3])
+            f_net  = parse_shares(found_row[4])
+            # 投信: [8][9][10]
+            t_buy  = parse_shares(found_row[8])
+            t_sell = parse_shares(found_row[9])
+            t_net  = parse_shares(found_row[10])
+            # 自營商合計: buy=[12]+[15], sell=[13]+[16], net=[11]
+            d_buy  = parse_shares(found_row[12]) + parse_shares(found_row[15])
+            d_sell = parse_shares(found_row[13]) + parse_shares(found_row[16])
+            d_net  = parse_shares(found_row[11])
+            # 三大合計
+            total_net = parse_shares(found_row[18])
+
+            table_frame = tk.Frame(content_frame, bg="#F7F8F9")
+            table_frame.pack(pady=6, padx=16, fill="x")
+
+            col_w = [7, 10, 10, 12]  # 欄寬（字元數）
+            hfont = ("Arial", 10, "bold")
+            rfont = ("Arial", 10)
+
+            # 表頭
+            headers = ["", "買  進", "賣  出", "買賣超"]
+            hdr_frame = tk.Frame(table_frame, bg="#E0EAF4")
+            hdr_frame.pack(fill="x")
+            for col, (h, w) in enumerate(zip(headers, col_w)):
+                anchor = "w" if col == 0 else "e"
+                tk.Label(hdr_frame, text=h, font=hfont, bg="#E0EAF4",
+                         width=w, anchor=anchor).grid(row=0, column=col, padx=2, pady=3)
+
+            rows_data = [
+                ("外  資", f_buy, f_sell, f_net),
+                ("投  信", t_buy, t_sell, t_net),
+                ("自營商", d_buy, d_sell, d_net),
+            ]
+
+            for r_idx, (label, buy, sell, net) in enumerate(rows_data):
+                bg = "#FFFFFF" if r_idx % 2 == 0 else "#F7F8F9"
+                row_frame = tk.Frame(table_frame, bg=bg)
+                row_frame.pack(fill="x")
+
+                net_text, net_color = net_display(net)
+
+                tk.Label(row_frame, text=label, font=rfont, bg=bg,
+                         width=col_w[0], anchor="w").grid(row=0, column=0, padx=2, pady=4)
+                tk.Label(row_frame, text=lots_str(buy), font=rfont, bg=bg,
+                         width=col_w[1], anchor="e").grid(row=0, column=1, padx=2, pady=4)
+                tk.Label(row_frame, text=lots_str(sell), font=rfont, bg=bg,
+                         width=col_w[2], anchor="e").grid(row=0, column=2, padx=2, pady=4)
+                tk.Label(row_frame, text=net_text, font=("Arial", 10, "bold"),
+                         bg=bg, fg=net_color,
+                         width=col_w[3], anchor="e").grid(row=0, column=3, padx=2, pady=4)
+
+            tk.Frame(table_frame, height=1, bg="#CCCCCC").pack(fill="x", pady=2)
+
+            total_text, total_color = net_display(total_net)
+            tot_frame = tk.Frame(table_frame, bg="#EEF4FB")
+            tot_frame.pack(fill="x")
+            tk.Label(tot_frame, text="三大合計", font=("Arial", 10, "bold"),
+                     bg="#EEF4FB", width=col_w[0], anchor="w").grid(row=0, column=0, padx=2, pady=5)
+            tk.Label(tot_frame, text="", bg="#EEF4FB",
+                     width=col_w[1]).grid(row=0, column=1)
+            tk.Label(tot_frame, text="", bg="#EEF4FB",
+                     width=col_w[2]).grid(row=0, column=2)
+            tk.Label(tot_frame, text=total_text, font=("Arial", 10, "bold"),
+                     bg="#EEF4FB", fg=total_color,
+                     width=col_w[3], anchor="e").grid(row=0, column=3, padx=2, pady=5)
+
+        top.after(0, update_ui)
+
+    threading.Thread(target=fetch_and_display, daemon=True).start()
+
+
 # 右鍵選單
 menu = Menu(root, tearoff=0)
 menu.add_command(label="視窗置頂", command=toggle_always_on_top)
 menu.add_command(label="盤後資訊", command=lambda: show_post_market_info(root))  # 傳遞主視窗 root
+menu.add_command(label="三大法人", command=show_institutional_info)
 
 # 綁定右鍵選單到主視窗
 root.bind("<Button-3>", show_menu)

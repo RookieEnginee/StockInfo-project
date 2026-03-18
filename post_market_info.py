@@ -322,7 +322,7 @@ def show_post_market_info(root):
     # 創建一個新的視窗來顯示盤後資訊
     post_market_window = tk.Toplevel(root)
     post_market_window.title("盤後資訊")
-    post_market_window.geometry("400x500")
+    post_market_window.geometry("400x540")
 
     # 驗證函數
     def validate_days(new_value):
@@ -402,7 +402,7 @@ def show_post_market_info(root):
     # 創建進度條
     progress_bar = ttk.Progressbar(post_market_window, orient="horizontal", length=300, mode="determinate")
     progress_bar.pack(pady=10)
-    progress_bar.place(relx=0.5, rely=0.86, anchor="center")  # 使用相對比例定位按鈕
+    progress_bar.place(relx=0.5, rely=0.80, anchor="center")  # 使用相對比例定位按鈕
 
     def on_closing(event=None):
         stop_event.set()  # 設置 Event，通知線程終止
@@ -414,7 +414,7 @@ def show_post_market_info(root):
     # 創建一個框架 (Frame) 用來放置兩個按鈕
     button_frame = tk.Frame(post_market_window)
     button_frame.pack(anchor='center',pady=5)
-    button_frame.place(relx=0.5, rely=0.96, anchor="center")  # 使用相對比例定位按鈕
+    button_frame.place(relx=0.5, rely=0.89, anchor="center")  # 使用相對比例定位按鈕
 
     # 添加計算按鈕
     calculate_button = tk.Button(button_frame, text="前往礦坑", font=("Arial", 11, "bold"), bg="#4289CA", fg="black",command=lambda: on_calculate(calculate_button,progress_bar,result_text,settingparams_entry),relief="raised", width=10)
@@ -427,6 +427,16 @@ def show_post_market_info(root):
     stop_button.pack(side="left", padx=5)
     post_market_window.bind('<space>', lambda event: stop_button.invoke()) # 綁定空格鍵
     stop_button.pack(pady=5)
+
+    # 透明度調整滑動條
+    slider_bar = tk.Frame(post_market_window, bg="#EBEBEB")
+    slider_bar.place(relx=0, rely=0.955, relwidth=1.0, relheight=0.045)
+    tk.Label(slider_bar, text="透明度", font=("Arial", 8),
+             bg="#EBEBEB", fg="#666").pack(side="left", padx=6)
+    pm_opacity = ttk.Scale(slider_bar, from_=0.2, to=1.0, orient="horizontal",
+                           command=lambda v: post_market_window.wm_attributes('-alpha', float(v)))
+    pm_opacity.set(1.0)
+    pm_opacity.pack(side="left", fill="x", expand=True, padx=(0, 6), pady=3)
 
     # 綁定 Esc 鍵來觸發 on_closing()
     post_market_window.bind('<Escape>', on_closing)
