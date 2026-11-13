@@ -45,44 +45,100 @@ def get_stock_name_from_cache(stock_code):
         pass
     return stock_code
 
+def get_tw_market_prefix(stock_code):
+    """回傳 'tse'（上市）或 'otc'（上櫃），找不到回傳 None"""
+    try:
+        stock_data = load_all_stock_data()
+        for item in stock_data["twse"]:
+            if item.get("Code") == stock_code:
+                return "tse"
+        for item in stock_data["tpex"]:
+            if item.get("SecuritiesCompanyCode") == stock_code:
+                return "otc"
+    except Exception:
+        pass
+    return None
+
+def fetch_twse_realtime(stock_code):
+    """
+    呼叫 TWSE MIS 即時 API，回傳 (price, prev_close, volume_lots, stock_name)。
+    盤前/停牌/查無資料時回傳 None。
+    """
+    prefix = get_tw_market_prefix(stock_code)
+    if prefix is None:
+        return None
+    url = (f"https://mis.twse.com.tw/stock/api/getStockInfo.jsp"
+           f"?ex_ch={prefix}_{stock_code}.tw&json=1&delay=0")
+    headers = {"Referer": "https://mis.twse.com.tw/"}
+    resp = requests.get(url, timeout=5, verify=False, headers=headers)
+    msg = resp.json().get("msgArray", [])
+    if not msg:
+        return None
+    item = msg[0]
+    z = item.get("z", "-")   # 成交價
+    y = item.get("y", "-")   # 昨收
+    v = item.get("v", "0")   # 成交量（張）
+    n = item.get("n", stock_code)
+    if not z or z == "-" or not y or y == "-":
+        return None
+    price      = float(z)
+    prev_close = float(y)
+    volume     = int(float(v.replace(",", ""))) if v not in ("-", "") else 0
+    return price, prev_close, volume, n.strip()
+
 # 設置抓取股市資料的函數
 def get_stock_info(stock_code, patterns=None):
     yf_code = get_yf_code(stock_code)
     is_tw_stock = yf_code.endswith(".TW")
 
     try:
-        ticker = yf.Ticker(yf_code)
-        fast_info = ticker.fast_info
-
-        price = fast_info.last_price
-        prev_close = fast_info.previous_close
-
-        if price is None or prev_close is None:
-            raise ValueError("無法取得股價")
-
-        change = round(price - prev_close, 2)
-        change_pct = round((change / prev_close) * 100, 2)
-        volume = fast_info.last_volume or 0
-
+        price = prev_close = None
+        volume = 0
+        used_twse_api = False
         stock_name = get_stock_name_from_cache(stock_code)
-        if stock_name == stock_code:
-            try:
-                info = ticker.info
-                stock_name = info.get("longName") or info.get("shortName", stock_code)
-            except Exception:
-                pass
+
+        if is_tw_stock:
+            result = fetch_twse_realtime(stock_code)
+            if result:
+                price, prev_close, volume, stock_name = result
+                used_twse_api = True
+
+        if price is None:
+            # 美股，或台股盤前/停牌/API 失敗 → fallback yfinance
+            ticker = yf.Ticker(yf_code)
+            fast_info = ticker.fast_info
+            price      = fast_info.last_price
+            prev_close = fast_info.previous_close
+            if price is None or prev_close is None:
+                raise ValueError("無法取得股價")
+            volume = fast_info.last_volume or 0
+            if not is_tw_stock and stock_name == stock_code:
+                try:
+                    info = ticker.info
+                    stock_name = info.get("longName") or info.get("shortName", stock_code)
+                except Exception:
+                    pass
+
+        change     = round(price - prev_close, 2)
+        change_pct = round((change / prev_close) * 100, 2)
 
         if change > 0:
             price_color = "Red"
-            change_str = f"+{change}"
+            change_str  = f"+{change}"
         elif change < 0:
             price_color = "Green"
-            change_str = str(change)
+            change_str  = str(change)
         else:
             price_color = "Black"
-            change_str = str(change)
+            change_str  = str(change)
 
-        volume_display = f"{volume // 1000:,}" if is_tw_stock else f"{volume:,}"
+        # TWSE API 的 volume 已是「張」；yfinance 的 volume 是「股」需 ÷1000
+        if used_twse_api:
+            volume_display = f"{volume:,}"
+        elif is_tw_stock:
+            volume_display = f"{volume // 1000:,}"
+        else:
+            volume_display = f"{volume:,}"
 
         price_label.config(text=f"目前股價: {price}", fg=price_color)
         change_label.config(text=f"漲跌幅: {change_str} ({change_pct}%)", fg=price_color)
@@ -363,8 +419,10 @@ def show_institutional_info():
     def fetch_and_display():
         now = datetime.now()
         current_time = now.strftime("%H:%M:%S")
+        is_after_close = current_time >= "13:30:00"
         # 盤中 (09:00~13:30) 看前一天；盤後看當天
-        start_date = now if current_time >= "13:30:00" else now - timedelta(days=1)
+        start_date = now if is_after_close else now - timedelta(days=1)
+        today_str  = now.strftime("%Y%m%d") if is_after_close else None
 
         found_row = None
         found_date = None
@@ -390,6 +448,10 @@ def show_institutional_info():
             except Exception:
                 continue
 
+        # 盤後但當天資料尚未更新
+        today_data_missing = (is_after_close and today_str is not None
+                              and found_date != today_str)
+
         def update_ui():
             for w in content_frame.winfo_children():
                 w.destroy()
@@ -400,6 +462,15 @@ def show_institutional_info():
                          font=("Arial", 11), bg="#F7F8F9", fg="#888",
                          justify="center").pack(expand=True)
                 return
+
+            # 盤後但當天資料尚未更新 → 跳出提示
+            if today_data_missing:
+                today_display = f"{today_str[:4]}/{today_str[4:6]}/{today_str[6:8]}"
+                messagebox.showinfo(
+                    "資料尚未更新",
+                    f"今日（{today_display}）三大法人資料尚未公布，\n將顯示前一天資料。",
+                    parent=top
+                )
 
             d = found_date
             display_date = f"{d[:4]}/{d[4:6]}/{d[6:8]}"
