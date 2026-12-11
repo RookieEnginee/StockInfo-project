@@ -2,10 +2,51 @@ import tkinter as tk
 from tkinter import messagebox
 from tkinter import ttk
 from tkinter import Menu
-import requests
-import re
+import os
+import sys
 import threading
 import time
+
+# 啟動畫面：yfinance 等模組要載入 1～2 秒，先顯示畫面讓使用者知道程式正在開啟
+RES_DIR = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))  # 打包後圖檔在 _internal
+root = tk.Tk()
+root.withdraw()
+root.iconbitmap(default=os.path.join(RES_DIR, "aaa.ico"))  # 所有視窗都用程式圖示
+splash = tk.Toplevel(root)
+splash.overrideredirect(True)
+splash.configure(bg="#F7F8F9", highlightthickness=1, highlightbackground="#4289CA")
+splash_img = tk.PhotoImage(file=os.path.join(RES_DIR, "splash.png"))  # 浣熊坐火箭，在進度軌道上往右飛
+SW, TY = 340, 74  # 畫布寬、軌道的 y
+X0, X1 = splash_img.width() // 2, SW - splash_img.width() // 2  # 火箭中心的起點、終點
+RY = TY - splash_img.height() // 2 + 6  # 火箭貼著軌道上方
+splash_cv = tk.Canvas(splash, width=SW, height=TY + 8, bg="#F7F8F9", highlightthickness=0)
+splash_cv.pack(padx=20, pady=(12, 0))
+splash_cv.create_line(X0, TY, X1, TY, width=8, fill="#DDE3EA", capstyle="round")
+splash_trail = splash_cv.create_line(X0, TY, X0, TY, width=8, fill="#4289CA", capstyle="round")
+splash_rocket = splash_cv.create_image(X0, RY, image=splash_img)
+tk.Label(splash, text="火箭升空中…", font=("Microsoft JhengHei", 12, "bold"), bg="#F7F8F9", fg="#333").pack(pady=(4, 14))
+splash.update_idletasks()
+splash.geometry(f"+{(splash.winfo_screenwidth() - splash.winfo_reqwidth()) // 2}"
+                f"+{(splash.winfo_screenheight() - splash.winfo_reqheight()) // 2}")
+
+def _load_slow_modules():
+    import yfinance, post_market_info  # noqa: F401  在背景載入，主執行緒才能讓進度條跑動
+
+_loader = threading.Thread(target=_load_slow_modules, daemon=True)
+_loader.start()
+# ponytail: 載入比例無法得知，載入中往 90% 逐漸逼近；載入完才衝到底，所以「跑到底」一定等於「載入完成」
+progress = 0.0
+while progress < 1:
+    progress = progress + (0.9 - progress) * 0.03 if _loader.is_alive() else min(1.0, progress + 0.02)
+    x = X0 + (X1 - X0) * progress
+    splash_cv.coords(splash_rocket, x, RY)
+    splash_cv.coords(splash_trail, X0, TY, x, TY)
+    root.update()
+    time.sleep(0.02)
+splash.destroy()
+
+import requests
+import re
 from datetime import datetime, timedelta
 import pytz
 import yfinance as yf
@@ -25,9 +66,13 @@ update_event = threading.Event()  # 用來控制更新是否停止
 global is_US_Stock
 
 def get_yf_code(stock_code):
-    if stock_code.isdigit():
-        return stock_code + ".TW"
-    return stock_code
+    if not stock_code[:1].isdigit():
+        return stock_code  # 美股
+    # 上櫃、興櫃在 Yahoo 是 .TWO；上市與查無的維持 .TW
+    data = load_all_stock_data()
+    if any(i.get("SecuritiesCompanyCode") == stock_code for i in data["tpex"] + data["tpee"]):
+        return stock_code + ".TWO"
+    return stock_code + ".TW"
 
 def get_stock_name_from_cache(stock_code):
     try:
@@ -62,11 +107,15 @@ def get_tw_market_prefix(stock_code):
 def fetch_twse_realtime(stock_code):
     """
     呼叫 TWSE MIS 即時 API，回傳 (price, prev_close, volume_lots, stock_name)。
-    盤前/停牌/查無資料時回傳 None。
+    查無資料（MIS 沒有昨收）時回傳 None。
     """
     prefix = get_tw_market_prefix(stock_code)
     if prefix is None:
-        return None
+        return fetch_tpex_esb_realtime(stock_code)  # 興櫃（或查無）不在 TWSE MIS
+    try:
+        return fetch_yahoo_tw_realtime(stock_code, prefix)
+    except Exception:
+        pass  # Yahoo 失敗或改版 → 退回 MIS（盤中可能慢 1～2 分鐘）
     url = (f"https://mis.twse.com.tw/stock/api/getStockInfo.jsp"
            f"?ex_ch={prefix}_{stock_code}.tw&json=1&delay=0")
     headers = {"Referer": "https://mis.twse.com.tw/"}
@@ -75,21 +124,44 @@ def fetch_twse_realtime(stock_code):
     if not msg:
         return None
     item = msg[0]
-    z = item.get("z", "-")   # 成交價
+    z = item.get("z", "-")   # 成交價（最近一盤；這一盤沒撮合時是 "-"）
+    if z in ("-", ""):
+        z = (item.get("trade") or {}).get("z", "-")   # 改用今天最後一筆成交
     y = item.get("y", "-")   # 昨收
     v = item.get("v", "0")   # 成交量（張）
     n = item.get("n", stock_code)
-    if not z or z == "-" or not y or y == "-":
+    if not y or y == "-":
         return None
-    price      = float(z)
     prev_close = float(y)
+    price      = float(z) if z not in ("-", "") else prev_close  # 今天還沒成交 → 顯示昨收、漲跌 0
     volume     = int(float(v.replace(",", ""))) if v not in ("-", "") else 0
     return price, prev_close, volume, n.strip()
+
+def fetch_yahoo_tw_realtime(stock_code, prefix):
+    """Yahoo 奇摩股市即時報價（盤中延遲數秒；MIS 盤中約每 2 分鐘才更新）"""
+    sym = f"{stock_code}.{'TW' if prefix == 'tse' else 'TWO'}"
+    x = requests.get("https://tw.stock.yahoo.com/_td-stock/api/resource/StockServices.stockList;symbols=" + sym,
+                     timeout=5, headers={"User-Agent": "Mozilla/5.0"}).json()[0]
+    prev_close = float(x["regularMarketPreviousClose"]["raw"])
+    p, v = x["price"]["raw"], x["volume"]
+    price = float(p) if p not in ("-", "") else prev_close  # 今天還沒成交 → 昨收、漲跌 0
+    return price, prev_close, (int(v) // 1000 if v not in ("-", "") else 0), x["symbolName"]
+
+def fetch_tpex_esb_realtime(stock_code):
+    """興櫃：櫃買中心興櫃即時報價，漲跌基準是前日均價。查無時回傳 None。"""
+    resp = requests.post("https://mis.tpex.org.tw/Quote.asmx/GETQ20",
+                         data={"SymbolID": stock_code}, timeout=5, verify=False)
+    q = dict(re.findall(r"<(\w+)>([^<]*)</\1>", resp.text))
+    if q.get("SymbolID") != stock_code or not q.get("PreAverage"):
+        return None
+    prev_avg = float(q["PreAverage"])
+    price = float(q["TradePrice"] or 0) or prev_avg  # 今天還沒成交 → 顯示前日均價、漲跌 0
+    return price, prev_avg, int(q["TradeStatisticTtlVol"] or 0) // 1000, q["SymbolName"]
 
 # 設置抓取股市資料的函數
 def get_stock_info(stock_code, patterns=None):
     yf_code = get_yf_code(stock_code)
-    is_tw_stock = yf_code.endswith(".TW")
+    is_tw_stock = yf_code.endswith((".TW", ".TWO"))
 
     try:
         price = prev_close = None
@@ -140,7 +212,7 @@ def get_stock_info(stock_code, patterns=None):
         else:
             volume_display = f"{volume:,}"
 
-        price_label.config(text=f"目前股價: {price}", fg=price_color)
+        price_label.config(text=f"目前股價: {round(price, 2)}", fg=price_color)
         change_label.config(text=f"漲跌幅: {change_str} ({change_pct}%)", fg=price_color)
         volume_label.config(text=f"成交量: {volume_display}", fg="DarkOrange")
         stock_code_label.config(text=f"股票名稱: {stock_name} ({stock_code})")
@@ -278,7 +350,7 @@ def getpattern():
     return patterns
 
 def update_stock_data(stock_code):
-    is_US_Stock = not stock_code.isdigit()
+    is_US_Stock = not stock_code[:1].isdigit()
 
     if is_US_Stock:
         market_open_time = "08:25:00"
@@ -359,8 +431,7 @@ def validate_input(char):
         return False
     return True
 
-# 設置GUI
-root = tk.Tk()
+# 設置GUI（root 已在檔案開頭的啟動畫面建立）
 root.title("股票資訊")
 root.geometry("230x190")  # 縮小視窗尺寸
 root.configure(bg="#F7F8F9")  # 背景色改為淺灰
@@ -408,11 +479,11 @@ def show_institutional_info():
         return f"{abs(shares) // 1000:,} 張"
 
     def net_display(shares):
-        lots = shares // 1000
+        lots = abs(shares) // 1000
         if shares > 0:
             return f"▲ {lots:,} 張", "#CC0000"
         elif shares < 0:
-            return f"▼ {abs(lots):,} 張", "#009900"
+            return f"▼ {lots:,} 張", "#009900"
         else:
             return "─ 0 張", "#666666"
 
@@ -427,23 +498,29 @@ def show_institutional_info():
         found_row = None
         found_date = None
 
-        for i in range(7):
+        # 興櫃/美股沒有三大法人資料，直接顯示查無
+        prefix = get_tw_market_prefix(stock_code)
+        for i in range(7 if prefix else 0):
             check_date = start_date - timedelta(days=i)
             if check_date.weekday() >= 5:
                 continue
             date_str = check_date.strftime("%Y%m%d")
             try:
-                url = (f"https://www.twse.com.tw/fund/T86"
-                       f"?response=json&date={date_str}&selectType=ALL")
-                resp = requests.get(url, timeout=10, verify=False)
-                jdata = resp.json()
-                if jdata.get("stat") == "OK" and jdata.get("data"):
-                    for row in jdata["data"]:
-                        if row[0].strip() == stock_code:
-                            found_row = row
-                            found_date = date_str
-                            break
-                if found_row:
+                if prefix == "tse":
+                    url = (f"https://www.twse.com.tw/fund/T86"
+                           f"?response=json&date={date_str}&selectType=ALL")
+                    jdata = requests.get(url, timeout=10, verify=False).json()
+                    rows = (jdata.get("data") or []) if jdata.get("stat") == "OK" else []
+                else:  # 上櫃：櫃買中心，欄位排成 T86 的順序
+                    url = (f"https://www.tpex.org.tw/www/zh-tw/insti/dailyTrade"
+                           f"?type=Daily&sect=EW&date={check_date:%Y/%m/%d}&response=json")
+                    jdata = requests.get(url, timeout=10, verify=False).json()
+                    rows = [[r[k] for k in (0, 1, 2, 3, 4, 5, 6, 7, 11, 12, 13, 22, 14, 15, 16, 17, 18, 19, 23)]
+                            for r in jdata["tables"][0]["data"]]
+                if rows:  # 這天已公布；不在表上 = 當天三大法人沒有買賣（表上沒有全為 0 的列）
+                    found_date = date_str
+                    found_row = next((r for r in rows if r[0].strip() == stock_code),
+                                     [stock_code, get_stock_name_from_cache(stock_code)] + ["0"] * 17)
                     break
             except Exception:
                 continue
@@ -458,7 +535,7 @@ def show_institutional_info():
 
             if not found_row:
                 tk.Label(content_frame,
-                         text="查無三大法人資料\n(上櫃/興櫃股票不在 TWSE T86 範圍內)",
+                         text="查無三大法人資料\n(興櫃、美股沒有三大法人資料)",
                          font=("Arial", 11), bg="#F7F8F9", fg="#888",
                          justify="center").pack(expand=True)
                 return
@@ -561,11 +638,107 @@ def show_institutional_info():
     threading.Thread(target=fetch_and_display, daemon=True).start()
 
 
+NIGHT_FUTURES = [("TXF", "台指期", 0), ("MXF", "小台指", 0), ("TMF", "微台指", 0),
+                 ("EXF", "電子期", 2), ("FXF", "金融期", 2)]  # (期交所代號, 顯示名稱, 小數位數)
+
+def fetch_night_futures():
+    """期交所夜盤（15:00～次日05:00）各商品近月報價：[(名稱, 小數位數, 報價 dict 或 None)]"""
+    body = {"MarketType": "1", "SymbolType": "F", "KindID": "1", "CID": "", "ExpireMonth": "",
+            "RowSize": "全部", "PageNo": "", "SortColumn": "", "AscDesc": "A"}  # MarketType 1 = 夜盤；CID 空白 = 全部指數期貨
+    quotes = requests.post("https://mis.taifex.com.tw/futures/api/getQuoteList", json=body,
+                           headers={"User-Agent": "Mozilla/5.0"}, timeout=10).json()["RtData"]["QuoteList"]
+    # 每個商品第一列是現貨（-P）；週契約代號不同（MX4…）；同代號第一個月契約就是近月
+    return [(name, dec, next((q for q in quotes if q["SymbolID"].startswith(cid) and not q["SymbolID"].endswith("-P")), None))
+            for cid, name, dec in NIGHT_FUTURES]
+
+def show_night_futures():
+    """顯示夜盤資訊，視窗開著就自動更新"""
+    top = tk.Toplevel(root)
+    top.title("夜盤資訊")
+    top.configure(bg="#F7F8F9")
+    top.resizable(False, False)
+    top.attributes("-topmost", always_on_top)
+
+    # 底部透明度調整列（先 pack，確保在最底層）
+    slider_bar = tk.Frame(top, bg="#EBEBEB")
+    slider_bar.pack(side="bottom", fill="x")
+    tk.Label(slider_bar, text="透明度", font=("Arial", 8),
+             bg="#EBEBEB", fg="#666").pack(side="left", padx=6)
+    top_opacity = ttk.Scale(slider_bar, from_=0.2, to=1.0, orient="horizontal",
+                            command=lambda v: top.wm_attributes('-alpha', float(v)))
+    top_opacity.set(1.0)
+    top_opacity.pack(side="left", fill="x", expand=True, padx=(0, 6), pady=3)
+
+    tk.Label(top, text="夜盤資訊（近月）", font=("Arial", 11, "bold"),
+             bg="#4289CA", fg="white").pack(fill="x", ipady=6)
+    info_label = tk.Label(top, text="載入中...\n", font=("Arial", 9), bg="#F7F8F9", fg="#888")
+    info_label.pack(pady=(4, 0))
+
+    table = tk.Frame(top, bg="#F7F8F9")
+    table.pack(padx=16, pady=(4, 10))
+    headers = ["商品", "成交價", "漲跌", "幅度", "最高", "最低", "成交量(口)"]
+    col_w = [7, 9, 8, 7, 9, 9, 10]
+    for c, (h, w) in enumerate(zip(headers, col_w)):
+        tk.Label(table, text=h, font=("Arial", 10, "bold"), bg="#E0EAF4", width=w,
+                 anchor="w" if c == 0 else "e").grid(row=0, column=c, sticky="ew", ipady=3)
+    cells = []
+    for r in range(len(NIGHT_FUTURES)):
+        bg = "#FFFFFF" if r % 2 == 0 else "#F7F8F9"
+        cells.append([tk.Label(table, font=("Arial", 10), bg=bg, width=w, anchor="w" if c == 0 else "e")
+                      for c, w in enumerate(col_w)])
+        for c, lbl in enumerate(cells[r]):
+            lbl.grid(row=r + 1, column=c, sticky="ew", ipady=4)
+
+    def num(s, dec):
+        return f"{float(s):,.{dec}f}"
+
+    def render(rows, err):
+        if not top.winfo_exists():
+            return
+        now = datetime.now()
+        in_session = now.hour >= 15 or now.hour < 5
+        if err:
+            info_label.config(text=f"夜盤資料取得失敗，稍後自動重試\n{now:%H:%M:%S}", fg="#CC0000")
+        else:
+            session = next((q["CDate"] for _, _, q in rows if q), "")
+            info_label.config(fg="#888", text=f"{session[4:6]}/{session[6:]} 夜盤（15:00～次日 05:00）\n"
+                              + ("" if in_session else "非夜盤時段，顯示上一個夜盤　") + f"更新 {now:%H:%M:%S}")
+            for r, (name, dec, q) in enumerate(rows):
+                traded = q and float(q["CLastPrice"] or 0) > 0
+                diff = float(q["CDiff"] or 0) if traded else 0
+                color = "#CC0000" if diff > 0 else "#009900" if diff < 0 else "#333"
+                arrow = "▲" if diff > 0 else "▼" if diff < 0 else ""
+                values = [name, "－", "－", "－", "－", "－", "0"]
+                if traded:
+                    values[1:] = [num(q["CLastPrice"], dec), f"{arrow}{num(abs(diff), dec)}", f"{q['CDiffRate']}%",
+                                  num(q["CHighPrice"], dec), num(q["CLowPrice"], dec), f"{int(q['CTotalVolume']):,}"]
+                for c, (lbl, v) in enumerate(zip(cells[r], values)):
+                    lbl.config(text=v, fg=color if c in (1, 2, 3) else "#333")
+        top.after(5000 if in_session else 60000, refresh)  # 夜盤每 5 秒更新；非夜盤時段每分鐘看一次是否開盤
+
+    def worker():
+        try:
+            rows, err = fetch_night_futures(), None
+        except Exception as e:  # 連線失敗或格式改變：顯示錯誤，下次照常重試
+            rows, err = None, e
+        try:
+            top.after(0, lambda: render(rows, err))
+        except (tk.TclError, RuntimeError):  # 抓資料時視窗已關閉
+            pass
+
+    def refresh():
+        if top.winfo_exists():  # 視窗關掉就停止更新
+            threading.Thread(target=worker, daemon=True).start()
+
+    refresh()
+
+
 # 右鍵選單
 menu = Menu(root, tearoff=0)
 menu.add_command(label="視窗置頂", command=toggle_always_on_top)
 menu.add_command(label="盤後資訊", command=lambda: show_post_market_info(root))  # 傳遞主視窗 root
 menu.add_command(label="三大法人", command=show_institutional_info)
+menu.add_command(label="夜盤資訊", command=show_night_futures)
 
 # 綁定右鍵選單到主視窗
 root.bind("<Button-3>", show_menu)
@@ -636,4 +809,5 @@ root.bind('<Control-Right>', increase_opacity)  # Ctrl + 右箭頭增加透明�
 root.bind('<Escape>', on_closing)
 
 # 顯示窗體
+root.deiconify()
 root.mainloop()

@@ -1,10 +1,12 @@
 import tkinter as tk
 from tkinter import messagebox
 from tkinter import ttk
+from tkinter import scrolledtext
 import requests
 import yfinance as yf
 import pandas as pd
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
+from decimal import Decimal, ROUND_HALF_UP
 import re
 from concurrent.futures import ThreadPoolExecutor
 import time
@@ -31,23 +33,16 @@ def get_stock_data(stock_code, start_date,end_date,TWO,days):
 
         # 獲取歷史資料，使用 start 和 end 參數來指定日期範圍
         with progress_lock:
-            stock_data = yf.download(stock_code, start=start_date, end=end_date, progress=False)
+            stock_data = yf.download(stock_code, start=start_date, end=end_date, progress=False, multi_level_index=False)
         # 顯示數據
         #print(stock_data['Volume'])
         #print(f"資料行數: {len(stock_data['Volume'])}")
         if stock_data.empty == False:
             # 获取成交量并计算总和
             trade_volumes = stock_data['Volume']
-            total_volume = trade_volumes.sum()
-            #print(f"總成交量: {total_volume}")
-            # 如果 total_volume 是 Series，提取其中的第一个数值
-            if isinstance(total_volume, pd.Series):
-                total_volume = int(total_volume.iloc[0])  # 提取第一个值
-                yesterday_volume = int(trade_volumes.values[-1])  # 提取前一天的成交量
-
-            close_series = stock_data['Close'].squeeze()
-            # 去除 NaN 並計算最大值，保留小數點後兩位
-            Stock_High_Price = round(close_series.dropna().max(), 2)
+            total_volume = int(trade_volumes.sum())
+            yesterday_volume = int(trade_volumes.iloc[-1])  # 前一天的成交量
+            Stock_High_Price = round(stock_data['Close'].dropna().max(), 2)
 
             #print(f"最高價: {Stock_High_Price}")
             return total_volume // 1000 // days,yesterday_volume // 1000,Stock_High_Price  # 返回平均成交量
@@ -60,29 +55,38 @@ def get_stock_data(stock_code, start_date,end_date,TWO,days):
 
 
 
-def calculate_Start_date(days,End_date):
-    # 計算正確啟始日期
-    # 初始化日期為今天
-    today_date = datetime.now()
-    start_date = today_date - timedelta(days=days)
-    start_date = start_date.strftime('%Y-%m-%d')    # 格式化日期
-    stock_data = yf.download("2330.TW", start=start_date, end=End_date, progress=False)
-    # 獲取歷史資料，使用 start 和 end 參數來指定日期範圍
-    while len(stock_data['Volume']) < days:
-        # 如果資料行數小於指定天數，start_date 往回推 1 天
-        start_date = pd.to_datetime(start_date) - pd.Timedelta(days=1)
-        start_date = start_date.strftime('%Y-%m-%d')  # 更新 start_date
-        stock_data = yf.download("2330.TW", start=start_date, end=End_date, progress=False)
-        if len(stock_data) == 0:
-            break
+def get_conference_dates(start, end):
+    """回傳 {公司代號: {法說會日期, ...}}，只含日期與 [start, end] 重疊的上市公司（公開資訊觀測站 法人說明會一覽表）"""
+    result = {}
+    for y, m in sorted({(start.year, start.month), (end.year, end.month)}):  # 範圍 ≤ 7 天，最多跨兩個月
+        form = {"encodeURIComponent": "1", "step": "1", "firstin": "1", "off": "1",
+                "TYPEK": "sii", "year": str(y - 1911), "month": f"{m:02d}", "co_id": ""}
+        resp = requests.post("https://mopsov.twse.com.tw/mops/web/ajax_t100sb02_1", data=form,
+                             headers={"User-Agent": "Mozilla/5.0"}, verify=False, timeout=20)
+        resp.raise_for_status()
+        if "公司代號" not in resp.text and "查無資料" not in resp.text:  # 被擋或改版，不要當成「沒有法說會」
+            raise RuntimeError("公開資訊觀測站回應格式異常")
+        for row in re.findall(r"<tr[^>]*>(.*?)</tr>", resp.text, re.S):
+            cells = [" ".join(re.sub(r"<[^>]+>", "", c).split()) for c in re.findall(r"<td[^>]*>(.*?)</td>", row, re.S)]
+            if len(cells) < 3:
+                continue
+            # 日期可能是 "115/12/10" 或 "115/11/10 至 115/12/16"
+            dates = [date(int(a) + 1911, int(b), int(c)) for a, b, c in re.findall(r"(\d{3})/(\d{2})/(\d{2})", cells[2])]
+            if dates and dates[0] <= end and dates[-1] >= start:
+                result.setdefault(cells[0], set()).add(cells[2])
+    return result
 
-    return start_date
+def calculate_Start_date(days,End_date):
+    # 起始日 = End_date 之前（不含）倒數第 days 個交易日；一次下載夠長的區間（交易日約佔日曆日 7 成）
+    start_date = (pd.to_datetime(End_date) - pd.Timedelta(days=days * 2 + 15)).strftime('%Y-%m-%d')
+    trading_days = yf.download("2330.TW", start=start_date, end=End_date, progress=False, multi_level_index=False).index
+    return trading_days[-days].strftime('%Y-%m-%d') if len(trading_days) >= days else start_date
 
 def calculate_End_date():
     # 初始化日期為今天
     today_date = datetime.now()
     retries = 0  # 記錄已重試次數
-    max_retries = 2  # 最大重試次數
+    max_retries = 14  # 往前找兩週，涵蓋週末與春節等長假
 
     while retries < max_retries:
         # 將日期格式化為 YYYYMMDD
@@ -93,13 +97,10 @@ def calculate_End_date():
 
         try:
             # 發送 GET 請求下載 CSV 資料
-            response = requests.get(url, timeout=15, verify=False)  # 設置超時為 5 秒
+            response = requests.get(url, timeout=15, verify=False)
         except requests.RequestException as e:
-            # 捕獲請求異常
-            print(f"請求失敗: {e}")
-            retries += 1
-            today_date -= timedelta(days=1)
-            continue
+            # 網路錯誤不能當成「這天沒資料」往前找，否則會悄悄改用前一天的資料
+            raise RuntimeError("無法連線 TWSE，請檢查網路後再試。") from e
 
         # 檢查是否成功取得資料
         if response.status_code == 200 and response.text.strip():
@@ -114,7 +115,7 @@ def calculate_End_date():
             retries += 1
 
     # 如果達到最大重試次數，拋出異常
-    raise RuntimeError(f"無法獲取資料，已嘗試 {max_retries} 次。")
+    raise RuntimeError("無法獲取資料，請等TWSE資料庫更新！")
 
 
 def process_stock(item, raw_data, days, start_date, end_date):
@@ -159,13 +160,16 @@ def process_batch(batch, raw_data, days, start_date, end_date,progress_bar):
     i = (100/(len(batch)*1))  # 計算迭代次數
     
     for item in batch:
-        stockdata = process_stock(item, raw_data, days, start_date, end_date)
-        if stockdata:  # 確保有結果時才追加
-            # 使用鎖保護進度條更新
-            with progress_lock:
+        try:
+            stockdata = process_stock(item, raw_data, days, start_date, end_date)
+        except Exception as e:  # 單檔出錯只略過該檔，不中斷整批
+            print(f"股票 {item['Code']} 處理失敗，略過：{e}")
+            stockdata = None
+        with progress_lock:  # 略過的股票也要推進度條
+            if stockdata:
                 stockAlldata.append(stockdata)
-                progress_bar['value'] += i
-                progress_bar.update()
+            progress_bar['value'] += i
+            progress_bar.update()
 
         if stop_event.is_set():  # 如果停止事件被設置，則終止處理
             print("停止計算，提前退出。")
@@ -195,8 +199,24 @@ def calculate_volume_difference(settingparams,result_text,start_date,end_date,ra
     else:
         filtered_data = twse_data
 
+    conference = None
+    if settingparams["conference_only"]:
+        today = datetime.now().date()
+        try:
+            conference = get_conference_dates(today, today + timedelta(days=7))
+        except Exception as e:
+            result_text.insert(tk.END, f"法說會資料取得失敗：{e}\n")
+            progress_bar.stop()
+            progress_bar.config(mode="determinate", value=0)
+            button.config(state=tk.NORMAL, text="前往礦坑", fg="black")
+            return
+        filtered_data = [item for item in filtered_data if item["Code"] in conference]
+        conf_header_at = result_text.index("end-1c")  # 符合條件的家數要全部篩完才知道，先記住標題要插的位置
+
+    progress_bar.stop()
+    progress_bar.config(mode="determinate", value=0)  # 準備完成，開始逐檔處理，改回一般進度條
     # 分批處理股票資料
-    batch_size = math.ceil(len(filtered_data) / 1)
+    batch_size = max(1, math.ceil(len(filtered_data) / 1))  # 清單為空時 range 的 step 不能是 0
     batches = [filtered_data[i:i + batch_size] for i in range(0, len(filtered_data), batch_size)]
 
     # 結果存放在這裡
@@ -218,8 +238,10 @@ def calculate_volume_difference(settingparams,result_text,start_date,end_date,ra
     #for result in all_results:
         #print(result)
     result_text.tag_configure("green", foreground="green")
+    shown = set()  # 實際顯示出來的股票代碼（同一檔可能爆量、跌幅各列一次）
     # 顯示結果
     for data in all_results:
+        conf_line = f"法說會: {'、'.join(sorted(conference[data['股票代碼']]))}\n" if conference else ""
         if (
             data["當日成交量"] >= (data["過去成交量平均"] * settingparams["threshold"])
             and data["成交量差異"] != 0
@@ -231,6 +253,8 @@ def calculate_volume_difference(settingparams,result_text,start_date,end_date,ra
             result_text.insert(tk.END, f"當日成交量: {data['當日成交量']} \n")
             result_text.insert(tk.END, f"過去{settingparams['days']}天成交量平均: {data['過去成交量平均']} \n")
             result_text.insert(tk.END, f"成交量差異: {data['成交量差異']} \n")
+            result_text.insert(tk.END, conf_line)
+            shown.add(data['股票代碼'])
 
             # 插入超連結
             yahoo_url = f"https://tw.stock.yahoo.com/quote/{data['股票代碼']}/technical-analysis"
@@ -245,7 +269,7 @@ def calculate_volume_difference(settingparams,result_text,start_date,end_date,ra
         if (最高價 != 0 and 股票價格!=0):
             差異價數 = (最高價 - 股票價格) / 最高價 * 100
             差異價數 = round(差異價數, 2)  # 保留兩位小數
-            建議買進價格 = 最高價*0.75
+            建議買進價格 = (Decimal(str(最高價)) * Decimal("0.75")).quantize(Decimal("0.01"), ROUND_HALF_UP)  # 四捨五入到小數 2 位
         else:
             差異價數 = 0
             股票價格 = 0
@@ -258,11 +282,16 @@ def calculate_volume_difference(settingparams,result_text,start_date,end_date,ra
             result_text.insert(tk.END, f"前{settingparams['days']}天最高價: {最高價} \n", "green")
             result_text.insert(tk.END, f"最高價差異: {差異價數}% \n","green")
             result_text.insert(tk.END, f"建議買進價格: {建議買進價格} \n","green")
+            result_text.insert(tk.END, conf_line, "green")
+            shown.add(data['股票代碼'])
 
             # 插入超連結
             yahoo_url = f"https://tw.stock.yahoo.com/quote/{data['股票代碼']}/technical-analysis"
             result_text.insert(tk.END, "詳細資料", ("link", yahoo_url))
             result_text.insert(tk.END, "\n\n")  # 分隔行
+
+    if conference is not None:
+        result_text.insert(conf_header_at, f"未來7天有法說會且符合條件的上市公司：{len(shown)} 家（有法說會的共 {len(filtered_data)} 家）\n\n")
 
     # 配置超連結樣式和行為
     def open_link(event):
@@ -293,30 +322,36 @@ def on_calculate(button,progress_bar,result_text,settingparams_entry):
             "samedayvolume": int(settingparams_entry["same_day_volume"].get()),
             "start_blowing": settingparams_entry["start_blowing"].get(),
             "Filter_out_ETF": settingparams_entry["Filter_out_ETF"].get(),
-            "HighPricedown": settingparams_entry["HighPricedown"].get()
+            "HighPricedown": settingparams_entry["HighPricedown"].get(),
+            "conference_only": settingparams_entry["conference_only"].get()
         }
-        # 禁用按鈕，防止重複點擊
-        button.config(state=tk.DISABLED, text="撿鑽石...", fg="White", disabledforeground="White")
-        stop_event.clear()  # 清除 Event，以便下次重新啟動線程
-        # 計算結束日期
-        end_date ,raw_data= calculate_End_date()
-        # 計算啟始日期
-        start_date = calculate_Start_date(settingparams["days"],end_date)    
-        # 插入格式化後的日期
+        if settingparams["threshold"] < 2:
+            raise ValueError("成交量倍數至少 2")
+    except ValueError:
+        messagebox.showerror("輸入錯誤", "請輸入有效的數字！")
+        return
+    # 禁用按鈕，防止重複點擊
+    button.config(state=tk.DISABLED, text="撿鑽石...", fg="White", disabledforeground="White")
+    stop_event.clear()  # 清除 Event，以便下次重新啟動線程
+    # 準備資料（下載當日行情、找起始日）要幾秒，先讓進度條來回跑，GUI 也不會卡住
+    progress_bar.config(mode="indeterminate")
+    progress_bar.start(10)
+    threading.Thread(target=run_calculation, args=(settingparams, result_text, button, progress_bar), daemon=True).start()
+
+def run_calculation(settingparams, result_text, button, progress_bar):
+    try:
+        end_date, raw_data = calculate_End_date()
+        start_date = calculate_Start_date(settingparams["days"], end_date)
         result_text.insert(tk.END, f"當日日期: {end_date} \r\n", "center")
         result_text.insert(tk.END, "\r\n", "center")  # 空一行也设置居中
-        # 啟動一個新線程來處理計算
-        calculate_thread = threading.Thread(target=calculate_volume_difference, args=(settingparams,result_text,start_date,end_date,raw_data,button,progress_bar))
-        calculate_thread.daemon = True
-        calculate_thread.start()
+        calculate_volume_difference(settingparams, result_text, start_date, end_date, raw_data, button, progress_bar)
+    except Exception as e:  # 任何一步出錯都要停進度條、恢復按鈕，不然會一直卡在「撿鑽石...」
+        msg = str(e)
+        progress_bar.stop()
+        progress_bar.config(mode="determinate", value=0)
+        button.config(state=tk.NORMAL, text="前往礦坑", fg="black")
+        button.after(0, lambda: messagebox.showerror("錯誤", msg))  # 對話框交給 GUI 執行緒開
 
-    except (ValueError, RuntimeError) as e:  # 捕获多个异常
-        button.config(state=tk.NORMAL, text="前往礦坑", fg="black")  
-        if isinstance(e, ValueError):
-            messagebox.showerror("輸入錯誤", "請輸入有效的數字！")      
-        elif isinstance(e, RuntimeError):
-            messagebox.showerror("錯誤", "無法獲取資料，請等TWSE資料庫更新！")
-        
 def show_post_market_info(root):
 
     # 創建一個新的視窗來顯示盤後資訊
@@ -332,8 +367,8 @@ def show_post_market_info(root):
         return False
 
     def validate_threshold(new_value):
-        """限制成交量倍數只能是 2 或更大的數字"""
-        if new_value == "" or (new_value.isdigit() and 2 <= int(new_value) <= 99):
+        """限制成交量倍數只能是 0~99 的數字（允許先打 1 再打 0~9；至少 2 倍在送出時檢查）"""
+        if new_value == "" or (new_value.isdigit() and int(new_value) <= 99):
             return True
         return False
 
@@ -364,6 +399,12 @@ def show_post_market_info(root):
     Filter_out_ETF_checkbox = tk.Checkbutton(entry_frame, text="過濾ETF/ETN", variable=Filter_out_ETF, font=("Arial", 10))
     Filter_out_ETF_checkbox.grid(row=1, column=2, padx=5, pady=5, sticky="w")  # 放在同一行的右邊
 
+    # 新增 "一週內法說會" 的選項
+    conference_only = tk.BooleanVar(value=False)
+    conference_checkbox = tk.Checkbutton(entry_frame, text="一週內法說會", variable=conference_only, font=("Arial", 10))
+    conference_checkbox.grid(row=2, column=2, padx=5, pady=5, sticky="w")
+    Tooltip(conference_checkbox, text="只顯示今天起未來7天有法說會的上市公司")
+
     # 成交量倍數
     tk.Label(entry_frame, text="設定成交量倍數", font=("Arial", 12)).grid(row=1, column=0, padx=5, pady=5, sticky="e")
     threshold_entry = tk.Entry(entry_frame, font=("Arial", 12), width=8, validate="key", validatecommand=(vcmd_threshold, "%P"))
@@ -388,12 +429,13 @@ def show_post_market_info(root):
         "days": days_entry,
         "start_blowing": start_blowing_var,
         "Filter_out_ETF": Filter_out_ETF,
+        "conference_only": conference_only,
         "threshold": threshold_entry,
         "same_day_volume": SamedayVolume_entry,
         "HighPricedown": HighPricedown_entry
     }
     # 結果顯示區域
-    result_text = tk.Text(post_market_window, width=50, height=15, font=("Arial", 10))
+    result_text = scrolledtext.ScrolledText(post_market_window, width=50, height=15, font=("Arial", 10))  # 右邊附滾動條
     result_text.tag_configure("center", justify='center')  # 設置居中對齊
     result_text.pack(pady=5)
     result_text.delete(1.0, tk.END)
