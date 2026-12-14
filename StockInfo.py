@@ -58,8 +58,6 @@ from functools import lru_cache
 ssl._create_default_https_context = ssl._create_unverified_context
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
-# 停止更新的旗標
-is_updating = False
 update_thread = None  # 用來存儲更新的線程
 update_event = threading.Event()  # 用來控制更新是否停止
 
@@ -159,7 +157,7 @@ def fetch_tpex_esb_realtime(stock_code):
     return price, prev_avg, int(q["TradeStatisticTtlVol"] or 0) // 1000, q["SymbolName"]
 
 # 設置抓取股市資料的函數
-def get_stock_info(stock_code, patterns=None):
+def get_stock_info(stock_code, stop):
     yf_code = get_yf_code(stock_code)
     is_tw_stock = yf_code.endswith((".TW", ".TWO"))
 
@@ -212,12 +210,16 @@ def get_stock_info(stock_code, patterns=None):
         else:
             volume_display = f"{volume:,}"
 
+        if stop.is_set():  # 已換查別檔或暫停 → 不要蓋掉新的畫面
+            return
         price_label.config(text=f"目前股價: {round(price, 2)}", fg=price_color)
         change_label.config(text=f"漲跌幅: {change_str} ({change_pct}%)", fg=price_color)
         volume_label.config(text=f"成交量: {volume_display}", fg="DarkOrange")
         stock_code_label.config(text=f"股票名稱: {stock_name} ({stock_code})")
 
     except Exception as e:
+        if stop.is_set():
+            return
         price_label.config(text="目前股價: 無法找到", fg="Black")
         change_label.config(text="漲跌幅: 無法找到", fg="Black")
         volume_label.config(text="成交量: 無法找到", fg="DarkOrange")
@@ -308,9 +310,10 @@ def get_stock_code(User_input_code):
     return User_input_code  # 如果未找到，返回 User_input_code
 
 def fetch_data():
-    global is_updating, update_thread, update_event
+    global update_thread, update_event
 
-    update_event = threading.Event()
+    update_event.set()                  # 停掉上一個還在跑的更新執行緒
+    update_event = threading.Event()    # 每次查詢一個自己的停止訊號
     update_thread = None
     User_input_code = stock_code_input.get()
     stock_code = get_stock_code(User_input_code)
@@ -318,11 +321,8 @@ def fetch_data():
     # 禁用按鈕防止重複點擊
     fetch_button.config(state=tk.DISABLED, text="補燃料...", fg="White", disabledforeground="White")
 
-    is_updating = True
-    update_event.clear()  # 重置事件
-
     # 啟動一個新線程來處理持續更新
-    update_thread = threading.Thread(target=update_stock_data, args=(stock_code,))
+    update_thread = threading.Thread(target=update_stock_data, args=(stock_code, update_event))
     update_thread.daemon = True
     update_thread.start()
     
@@ -349,7 +349,7 @@ def getpattern():
     }
     return patterns
 
-def update_stock_data(stock_code):
+def update_stock_data(stock_code, stop):
     is_US_Stock = not stock_code[:1].isdigit()
 
     if is_US_Stock:
@@ -362,11 +362,11 @@ def update_stock_data(stock_code):
         market_close_time = "13:45:00"
         current_time = datetime.now().strftime("%H:%M:%S")
 
-    if market_open_time <= current_time <= market_close_time and is_updating:
-        while market_open_time <= current_time <= market_close_time and is_updating:
-            get_stock_info(stock_code)
+    if market_open_time <= current_time <= market_close_time and not stop.is_set():
+        while market_open_time <= current_time <= market_close_time and not stop.is_set():
+            get_stock_info(stock_code, stop)
             for _ in range(1):
-                if update_event.is_set():
+                if stop.is_set():
                     return
                 time.sleep(1)
                 if is_US_Stock:
@@ -375,13 +375,12 @@ def update_stock_data(stock_code):
                 else:
                     current_time = datetime.now().strftime("%H:%M:%S")
     else:
-        get_stock_info(stock_code)
+        get_stock_info(stock_code, stop)
 
-    fetch_button.config(state=tk.NORMAL, text="To The Moon", fg="black")
+    if not stop.is_set():  # 被新查詢取代時，按鈕狀態歸新的執行緒管
+        fetch_button.config(state=tk.NORMAL, text="To The Moon", fg="black")
 
 def stop_update():
-    global is_updating
-    is_updating = False
     update_event.set()  # 設置事件，通知更新線程停止
 
     fetch_button.config(state=tk.NORMAL, text="To The Moon", fg="black")
